@@ -5,6 +5,7 @@ import { WpCliOptions } from './simplystatic';
 import { runStaaticPublish } from './staatic';
 import { fetchAllContent, fetchPluginSettings, generateLlmsTxt, generateLlmsFullTxt, generateSitemap, stripHtml, LlmsPluginSettings, WpPost } from './llms';
 import { deployToCloudflarePages } from './cloudflare';
+import { findMissingPages } from './deploy-guards';
 import { SiteConfig } from '../shared/types';
 
 /** Resolve a file path within a directory, throwing if it escapes the boundary. */
@@ -85,6 +86,26 @@ export async function runDeployPipeline(ctx: DeployContext): Promise<string> {
   await generateLlmsTxt(llmsOpts);
   await generateLlmsFullTxt(llmsOpts);
 
+  // Every URL in the sitemap must exist in the export before anything ships.
+  // A partial export otherwise deploys cleanly, and Cloudflare Pages answers
+  // each missing page with the homepage and a 200.
+  const excluded = new Set(sitemapExclude);
+  const expectedSlugs = [
+    '',
+    ...content.pages.filter((p) => !excluded.has(p.slug)).map((p) => p.slug),
+    ...content.posts.map((p) => p.slug),
+  ];
+  const missing = findMissingPages(ctx.config.staticOutputDir, expectedSlugs);
+  if (missing.length > 0) {
+    const shown = missing.slice(0, 10).map((s) => `/${s}${s ? '/' : ''}`).join(', ');
+    const more = missing.length > 10 ? ` and ${missing.length - 10} more` : '';
+    throw new Error(
+      `Staatic's export is missing ${missing.length} of ${expectedSlugs.length} pages (${shown}${more}). ` +
+      'Nothing was deployed, so the live site is unchanged. Run the deploy again. If it keeps happening, check the Staatic publication log in WordPress.',
+    );
+  }
+  ctx.onLog(`Export check passed: all ${expectedSlugs.length} pages present.`);
+
   // Step 2.5: Harden the static output + copy favicon + inject head tags
   ctx.onStep('hardening');
   ctx.onLog('--- Step 2.5: Writing security headers, redirect rules, favicon, and head tags ---');
@@ -118,7 +139,9 @@ export async function runDeployPipeline(ctx: DeployContext): Promise<string> {
  * for crisp rendering in modern browsers at any resolution.
  */
 function copyFavicon(outputDir: string, onLog: (msg: string) => void): void {
-  const assetsDir = path.join(__dirname, '..', '..', 'favicon-assets');
+  // __dirname is the add-on's dist/ folder at runtime (webpack bundles
+  // everything into dist/main.js), so favicon-assets/ is one level up.
+  const assetsDir = path.join(__dirname, '..', 'favicon-assets');
   if (!fs.existsSync(assetsDir)) {
     onLog('Warning: favicon-assets/ not found — skipping favicon copy');
     return;

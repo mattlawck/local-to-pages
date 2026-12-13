@@ -5,6 +5,22 @@ import { getConfig, saveConfig, getStoreStatus } from './store';
 import { runDeployPipeline } from './deploy';
 import { runPreflight } from './preflight';
 import { findMysqlSocket } from './simplystatic';
+import { acquireDeployLock, releaseDeployLock } from './deploy-guards';
+
+/**
+ * Registers an IPC listener, replacing any earlier one on the same channel.
+ *
+ * Local can run this add-on's main entry again in the same process (it does
+ * this after downloading a lightning service, such as a new PHP version).
+ * Plain `ipcMain.on` would then add a second listener, and one click would
+ * run the deploy pipeline twice at once. Every channel here belongs to this
+ * add-on, so clearing a channel first only removes our own earlier copy.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function listen(channel: string, listener: (event: Electron.IpcMainEvent, ...args: any[]) => void): void {
+  ipcMain.removeAllListeners(channel);
+  ipcMain.on(channel, listener);
+}
 
 async function fetchSiteInfo(siteUrl: string): Promise<{ title: string; description: string }> {
   try {
@@ -71,7 +87,7 @@ function resolveSite(siteId: string): { site: any; siteUrl: string; phpVersion: 
 }
 
 export default function init(): void {
-  ipcMain.on(IPC.RUN_PREFLIGHT, async (event: Electron.IpcMainEvent, siteId: string) => {
+  listen(IPC.RUN_PREFLIGHT, async (event: Electron.IpcMainEvent, siteId: string) => {
     const send = (channel: string, data: unknown) => event.sender.send(channel, data);
     try {
       const { site, siteUrl, phpVersion } = resolveSite(siteId);
@@ -97,21 +113,21 @@ export default function init(): void {
     }
   });
 
-  ipcMain.on(IPC.GET_CONFIG, (event: Electron.IpcMainEvent, siteId: string) => {
+  listen(IPC.GET_CONFIG, (event: Electron.IpcMainEvent, siteId: string) => {
     const config = getConfig(siteId);
     event.reply(IPC.CONFIG_DATA, { siteId, config });
     // Reported after the config so the UI can explain empty or unencrypted settings.
     event.reply(IPC.STORE_STATUS, { siteId, status: getStoreStatus() });
   });
 
-  ipcMain.on(
+  listen(
     IPC.SAVE_CONFIG,
     (_event: Electron.IpcMainEvent, payload: { siteId: string; config: SiteConfig }) => {
       saveConfig(payload.siteId, payload.config);
     },
   );
 
-  ipcMain.on(IPC.START_DEPLOY, async (event: Electron.IpcMainEvent, siteId: string) => {
+  listen(IPC.START_DEPLOY, async (event: Electron.IpcMainEvent, siteId: string) => {
     const send = (channel: string, data: unknown) => event.sender.send(channel, data);
 
     if (!findMysqlSocket(siteId)) {
@@ -119,7 +135,18 @@ export default function init(): void {
       return;
     }
 
-    await executeDeploy(event, siteId);
-  });
+    // Two pipelines for one site share Staatic's staging and output folders,
+    // and each wipes the other's files. Refuse the second one. Its log line
+    // goes to the panel already showing the running deploy, which carries on.
+    if (!acquireDeployLock(siteId)) {
+      send(IPC.LOG, { siteId, message: 'A deploy is already running for this site. Ignoring the second request.' });
+      return;
+    }
 
+    try {
+      await executeDeploy(event, siteId);
+    } finally {
+      releaseDeployLock(siteId);
+    }
+  });
 }
